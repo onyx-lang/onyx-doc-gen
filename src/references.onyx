@@ -1,0 +1,142 @@
+use core {*}
+
+links: Map(str, str)
+unique_names: Map(str, str)
+broken: Map(str, bool)
+
+escape :: (text: str) -> str {
+    out: dyn_str;
+    start := 0;
+    for c, i in text {
+        entity: str;
+        switch c {
+            case '&' do entity = "&amp;";
+            case '<' do entity = "&lt;";
+            case '>' do entity = "&gt;";
+            case '"' do entity = "&quot;";
+            case '\'' do entity = "&#39;";
+            case _ do continue;
+        }
+        append(&out, text[start .. i], entity);
+        start = i + 1;
+    }
+    if start == 0 do return text;
+    append(&out, text[start .. text.count]);
+    return out;
+}
+
+quote_url :: (text: str) -> str {
+    hex := "0123456789ABCDEF";
+    out: dyn_str;
+    for c in text {
+        if c->is_alphanum() || str.contains("-_.~/", c) {
+            out << c;
+        } else {
+            out << cast(u8) '%';
+            out << hex[c >> 4];
+            out << hex[c & 15];
+        }
+    }
+    return out;
+}
+
+anchor :: (name: str) -> str {
+    if !str.contains(name, ' ') do return name;
+    return str.replace(name, " ", "-");
+}
+
+url :: (pkg: str, name := "") -> str {
+    path := cat(options.prefix, "/", quote_url(pkg), ".html");
+    if !name do return path;
+    return cat(path, "#", quote_url(anchor(name)));
+}
+
+resolve :: (pkg, name: str) -> str {
+    local := cat(pkg, ".", name);
+    if links->has(local) do return local;
+    if links->has(name) do return name;
+    for prefix in str.["core.", "builtin."] {
+        qualified := cat(prefix, name);
+        if links->has(qualified) do return qualified;
+    }
+    return unique_names->get(name) ?? "";
+}
+
+index_symbols :: () {
+    links = make(Map(str, str));
+    unique_names = make(Map(str, str));
+    broken = make(Map(str, bool));
+    for p in packages do links->put(p.name, url(p.name));
+    for p in packages {
+        for sym in p.symbols {
+            path := cat(p.name, ".", sym.name);
+            links->put(path, url(p.name, sym.name));
+            unique_names->put(sym.name, "" if unique_names->has(sym.name) else path);
+            for v in sym.variants {
+                for m in v.members {
+                    key := cat(path, ".", m.name);
+                    if !links->has(key) do links->put(key, url(p.name, cat(sym.name, ".", m.name)));
+                }
+            }
+        }
+    }
+    for p in packages {
+        for sym in p.symbols {
+            for &v in sym.variants {
+                if !v.implementation || str.strip_whitespace(v.notes) do continue;
+                dest := resolve(p.name, v.implementation);
+                if dest && dest != cat(p.name, ".", sym.name) do v.notes = cat("See [[", dest, "]].");
+            }
+        }
+    }
+}
+
+link :: (out: &dyn_str, pkg, name, label: str, location := "") {
+    key := resolve(pkg, name);
+    if key {
+        append(out, "<a href=\"", escape(links->get(key)->unwrap()), "\">", escape(label), "</a>");
+    } else {
+        if location do broken->put(cat(location, " -> ", name), true);
+        append(out, escape(label));
+    }
+}
+
+signature_html :: (out: &dyn_str, pkg, text: str) {
+    // Only link complete identifiers. Escape punctuation separately so that
+    // operator spellings and type expressions cannot introduce HTML.
+    start := 0;
+    i := 0;
+    while i < text.count {
+        if !text[i]->is_alpha() && text[i] != '_' {
+            i += 1;
+            continue;
+        }
+        append(out, escape(text[start .. i]));
+        start = i;
+        while i < text.count {
+            c := text[i];
+            if c == '.' && i+1 < text.count && (text[i+1]->is_alpha() || text[i+1] == '_') {
+                i += 1;
+                continue;
+            }
+            if !c->is_alphanum() && c != '_' do break;
+            i += 1;
+        }
+        link(out, pkg, text[start .. i], text[start .. i]);
+        start = i;
+    }
+    append(out, escape(text[start .. text.count]));
+}
+
+source_link :: (out: &dyn_str, item: &Variant) {
+    if !options.repository || !options.revision || !options.source_root do return;
+    file := item.file;
+    if os.Path.is_absolute(file) {
+        prefix := cat(options.source_root, "/");
+        if !str.starts_with(file, prefix) do return;
+        file = file[prefix.count .. file.count];
+    }
+    if str.contains(file, "../") do return;
+    append(out, "<a href=\"", escape(options.repository), "/blob/", quote_url(options.revision), "/",
+           quote_url(file), "#L", tprintf("{}", item.line), "\">Source</a>");
+}

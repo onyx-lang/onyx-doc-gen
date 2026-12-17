@@ -1,706 +1,105 @@
+#load "./library"
+#load "./references"
 #load "./markdown"
+#load "./html"
+#load "./checks"
 
-use core {package, *}
-use core.encoding {osad}
+use core {*}
+use core.encoding.json
 
-use markdown
+Options :: struct {
+    input, manifest, supplement, report, index: str;
+    repository, revision, source_root: str;
+    output: str = "generated";
+    prefix: str = "/packages";
+    ignore: [] str;
+    coverage, examples: bool;
+}
 
-generate_link_from_source :: (s: doc.Doc_Location, docs: &doc.Doc) =>
-    tprintf("https://github.com/onyx-lang/onyx/tree/master{}#L{}",
-        str.advance(docs.files[s.file_id].name, os.env("ONYX_PATH")->unwrap().count),
-        s.line);
+options := Options.{}
 
-ignored_packages: [..] str;
-should_ignore_package :: (s: str) =>
-    Slice.some(ignored_packages, [prefix](str.starts_with(s, prefix)));
+fail :: (message: str) {
+    eprintf("{}\n", message);
+    os.exit(1);
+}
 
-url_prefix := "/packages"
+read :: (path: str) -> str {
+    data := os.get_contents(path);
+    if !data do fail(aprintf("Missing or empty input '{}'", path));
+    return data;
+}
+
+write :: (path, data: str) {
+    if !os.File.write_contents(path, data) do fail(aprintf("Unable to write '{}'", path));
+}
+
+mkdir :: (path: str) {
+    if !os.Directory.create_all(path) do fail(aprintf("Unable to create '{}'", path));
+}
+
+cat :: (parts: ..str) -> str {
+    return str.join(parts, "");
+}
+
+append :: (out: &dyn_str, parts: ..str) {
+    for part in parts do dyn_str.append(out, part);
+}
+
+decode :: (path: str) -> json.Value {
+    data := json.decode(read(path));
+    if data->is_ok() do return data->unwrap().root;
+    fail(cat("Invalid JSON in ", path));
+    return json.null_value();
+}
+
+parse_args :: (args: [] cstr) {
+    i := 0;
+    while i < args.count {
+        arg := str.as_str(args[i]);
+        i += 1;
+        if arg == "--" do continue;
+        if arg == "--coverage" { options.coverage = true; continue; }
+        if arg == "--check-examples" { options.examples = true; continue; }
+        if arg == "--help" {
+            println("""Usage: onyx-doc-gen FILE.odoc | --manifest FILE
+    [--output DIR] [--url-prefix PATH] [--ignore-pkgs PREFIX,...] [--index FILE]
+    [--source-root DIR --repository URL --revision REV] [--supplement FILE]
+    [--coverage] [--json FILE] [--check-examples]""");
+            os.exit(0);
+        }
+        if !str.starts_with(arg, "--") {
+            if options.input do fail("Expected one input file");
+            options.input = arg;
+            continue;
+        }
+        key, value := str.bisect(arg, '=');
+        if !str.contains(arg, '=') {
+            if i >= args.count do fail(cat("Missing argument for ", arg));
+            value = str.as_str(args[i]);
+            i += 1;
+        }
+        switch key {
+            case "--manifest" do options.manifest = value;
+            case "--supplement" do options.supplement = value;
+            case "--output" do options.output = value;
+            case "--url-prefix" do options.prefix = str.trim_end(value, '/');
+            case "--ignore-pkgs" do options.ignore = str.split(value, ',');
+            case "--index" do options.index = value;
+            case "--repository" do options.repository = str.trim_end(value, '/');
+            case "--revision" do options.revision = value;
+            case "--source-root" do options.source_root = os.Path.abs(value);
+            case "--json" do options.report = value;
+            case _ do fail(cat("Unknown option ", key));
+        }
+    }
+    if (options.input.count > 0) == (options.manifest.count > 0) do fail("Supply one .odoc file or --manifest");
+}
 
 main :: (args: [] cstr) {
-    if args.length == 0 {
-        eprintf("""Usage:
-    onyx-doc-gen <file.odoc> [--ignore-pkgs=...] [--output=generated] [--index=index_file] [--url-prefix=/packages]\n""");
-        os.exit(1);
-    }
-
-    index_file := "";
-    destination_folder := "generated";
-
-    args_iter := Iterator.from(args)->map(x => str.as_str(x));
-    
-    odoc_file := Iterator.next(args_iter)->expect("Expected an output file name.");
-    contents  := os.get_contents(odoc_file);
-    if !contents {
-        eprintf("""Failed to read contents of '{}'.\n""", odoc_file);
-        os.exit(1);
-    }
-
-    for args_iter {
-        key, value := str.bisect(it, "=");
-        switch key {
-            case "--ignore-pkgs" {
-                Array.concat(&ignored_packages, str.split(value, ','));
-            }
-
-            case "--output" {
-                destination_folder = value;
-            }
-
-            case "--index" {
-                index_file = value;
-            }
-
-            case "--url-prefix" {
-                url_prefix = value
-            }
-
-            case _ {
-                eprintf("Unknown argument: '{}'\n", it);
-                os.exit(1);
-            }
-        }
-    }
-
-    maybe_docs := osad.deserialize(doc.Doc, contents);
-    if !maybe_docs {
-        eprintf("Failed to parse documentation file.\n");
-        return;
-    }
-
-    docs := maybe_docs->unwrap();
-
-    generate_docs(&docs, destination_folder);
-
-    if index_file {
-        generate_index_file(&docs, index_file, destination_folder);
-    }
+    parse_args(args);
+    load_library();
+    index_symbols();
+    render_library();
+    report_coverage();
+    if options.examples do check_examples();
 }
-
-generate_docs :: (docs: &doc.Doc, destination_folder: str) {
-    if os.Directory.exists(destination_folder) {
-        log(.Info, tprintf("Removing old '{}' directory.", destination_folder));
-        os.Directory.remove_recursive(destination_folder);
-    }
-
-    log(.Info, tprintf("Creating '{}'.", destination_folder));
-    os.Directory.create(destination_folder);
-
-    generate_static_folder(destination_folder);
-
-    package_folder := tprintf("{}/packages", destination_folder);
-    log(.Info, tprintf("Creating '{}'.", package_folder));
-    os.Directory.create(package_folder);
-
-    for& p in docs.packages {
-        if should_ignore_package(p.qualified_name) {
-            log(.Info, tprintf("Ignoring '{}'", p.qualified_name));
-            continue;
-        }
-
-        use file := os.File.open(tprintf("{}/{}.html", package_folder, p.qualified_name), .Write)->unwrap();
-        output: dyn_str;
-        generate_html_file_start(docs, &output, tprintf("Package {}", p.qualified_name), ~~p.id);
-        generate_package_html_file(docs, p, &output);
-        generate_html_file_end(docs, &output);
-
-        io.Stream.write(&file, output);
-        log(.Info, tprintf("Created '{}.html'", p.qualified_name));
-    }
-}
-
-generate_index_file :: (docs: &doc.Doc, index_file: str, destination_folder: str) {
-    index_contents := os.get_contents(index_file);
-    if !index_contents {
-        eprintf("Failed to open file {}.\n", index_file);
-        return;
-    }
-
-    use file := os.File.open(tprintf("{}/index.html", destination_folder), .Write)->unwrap();
-    output: dyn_str;
-    generate_html_file_start(docs, &output, "Index");
-
-    generated_markup := markdown.translate_to_html(index_contents);
-
-    dyn_str.append(&output, "<div>");
-    dyn_str.append(&output, generated_markup);
-    dyn_str.append(&output, "</div>");
-
-    generate_html_file_end(docs, &output);
-
-    io.Stream.write(&file, output);
-    log(.Info, "Created 'index.html'");
-}
-
-generate_static_folder :: (destination_folder: str) {
-    static_folder := tprintf("{}/static", destination_folder);
-    os.Directory.create(static_folder);
-
-    write_file :: macro (name: str, contents: str) -> u32 {
-        use file := os.File.open(name, .Write)->unwrap();
-        io.Stream.write(&file, contents);
-        return 0;
-    }
-
-    write_file(tprintf("{}/style.css", static_folder), #file_contents "./parts/style.css");
-    write_file(tprintf("{}/logo_256.png", static_folder), #file_contents "./parts/logo_256.png");
-    write_file(tprintf("{}/FiraCode-Regular.woff", static_folder), #file_contents "./parts/FiraCode-Regular.woff");
-    write_file(tprintf("{}/highlight.min.css", static_folder), #file_contents "./parts/highlight.min.css");
-    write_file(tprintf("{}/highlight.min.js", static_folder), #file_contents "./parts/highlight.min.js");
-    write_file(tprintf("{}/fuse.js", static_folder), #file_contents "./parts/fuse.js");
-    write_file(tprintf("{}/GeistMono-Medium.otf", static_folder), #file_contents "./parts/GeistMono-Medium.otf");
-    write_file(tprintf("{}/favicon.ico", static_folder), #file_contents "./parts/favicon.ico");
-    write_file(tprintf("{}/script.js", static_folder), #file_contents "./parts/script.js")
-
-    //     prefix, postfix := str.bisect(, "PACKAGE_PLACEHOLDER")
-    //     return tprintf("{}{}{}", prefix, url_prefix, postfix)
-    // })
-}
-
-generate_html_file_start :: (docs: &doc.Doc, output: &dyn_str, title: str, selected_package_id := -1) {
-    conv.format(output, """
-<!DOCTYPE html>
-<html class="ui-theme" lang="en">
-    <head>
-        <title>{}</title>
-        <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-
-        <link rel="stylesheet" href="/static/highlight.min.css" />
-        <link rel="stylesheet" href="/static/style.css" />
-        <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
-
-        <script src="/static/fuse.js"></script>
-        <script src="/static/highlight.min.js"></script>
-        <script src="/static/script.js"></script>
-    </head>
-
-    <body>
-""", title);
-
-    dyn_str.append(output, #file_contents "./parts/navbar.html");
-
-    dyn_str.append(output, "<main>");
-
-    {
-        sidebar := build_package_tree_sidebar(docs, ~~selected_package_id);
-        defer delete(&sidebar);
-
-        dyn_str.append(output, sidebar);
-    }
-
-    dyn_str.append(output, "<div class=\"main-view\">");
-
-}
-
-generate_html_file_end :: (docs: &doc.Doc, output: &dyn_str) {
-    dyn_str.append(output, "</div></main>");
-
-    dyn_str.append(output, #file_contents "./parts/footer.html");
-
-    dyn_str.append(output, """
-<script>
-    window.addEventListener("load", () => {
-        hljs.configure({ cssSelector: 'pre.hljs code' })
-        hljs.highlightAll();
-    });
-</script>""");
-
-    dyn_str.append(output, build_json_index_script_tag(docs));
-
-    dyn_str.append(output, "</body></html>");
-}
-
-generate_package_html_file :: (docs: &doc.Doc, p: &doc.Doc_Package, output: &dyn_str) {
-    conv.format(output, "<header class=\"package-heading\"><p class=\"package-kicker\">Package</p><h1>{}</h1></header>", p.qualified_name);
-
-    for p.notes {
-        dyn_str.append(output, "<div class=\"package-description\">");
-        generated_markup := markdown.translate_to_html(markdown.indent_markdown_deindent(it));
-        defer delete(&generated_markup);
-
-        dyn_str.append(output, generated_markup);
-        dyn_str.append(output, "</div>");
-    }
-
-    output_all :: macro (arr: $T, f: $F) {
-        for arr {
-            #if #defined(it.flags) {
-                if it.flags & .Is_Overloaded {
-                    f(docs, it, output);
-                    continue;
-                }
-            }
-
-            output_entity_header(docs, it, output);
-            f(docs, it, output);
-            dyn_str.append(output, "</div>");
-        }
-    }
-
-    structs := filter_and_sort(docs.structures, p);
-    output_all(structs, output_struct_definition);
-
-    enums := filter_and_sort(docs.enumerations, p);
-    output_all(enums, output_enum_definition);
-
-    unions := filter_and_sort(docs.unions, p);
-    output_all(unions, output_union_definition);
-
-    distincts := filter_and_sort(docs.distinct_types, p);
-    output_all(distincts, output_distinct_definition);
-
-    procs := filter_and_sort(docs.procedures, p);
-    output_all(procs, output_procedure_definition);
-
-   // build_symbol_sidebar(
-   //     Iterator.concat(
-   //         Iterator.from(structs)->flat_map(x => Iterator.concat(
-   //             Iterator.single(SidebarSymbol.{ x.name, x.name, 0 }),
-   //             Iterator.from(x.methods)->map((m, [x]) =>
-   //                 SidebarSymbol.{ m.name, tprintf("{}.{}", x.name, m.name), 1 }
-   //             )
-   //         )),
-   //         Iterator.from(enums)->map(x => SidebarSymbol.{ x.name, x.name, 0 }),
-   //         Iterator.from(unions)->flat_map(x => Iterator.concat(
-   //             Iterator.single(SidebarSymbol.{ x.name, x.name, 0 }),
-   //             Iterator.from(x.methods)->map((m, [x]) =>
-   //                 SidebarSymbol.{ m.name, tprintf("{}.{}", x.name, m.name), 1 }
-   //             )
-   //         )),
-   //         Iterator.from(distincts)->flat_map(x => Iterator.concat(
-   //             Iterator.single(SidebarSymbol.{ x.name, x.name, 0 }),
-   //             Iterator.from(x.methods)->map((m, [x]) =>
-   //                 SidebarSymbol.{ m.name, tprintf("{}.{}", x.name, m.name), 1 }
-   //             )
-   //         )),
-   //         Iterator.from(procs)->map(x => SidebarSymbol.{ x.name, x.name, 0 })),
-   //     output);
-}
-
-filter_and_sort :: (arr: [] $T, p: &doc.Doc_Package) -> [] &T {
-    output := Iterator.from(arr, by_pointer=true)
-        |> Iterator.filter(x => x.visibility == .Public)
-        |> Iterator.filter(p, (it, p) => cast(u32, it.package_id) == ~~p.id)
-        |> Iterator.collect();
-
-    Array.sort(output, (x, y) => {
-        if x.visibility != y.visibility {
-            return cast(i32, x.visibility) - cast(i32, y.visibility);
-        }
-
-        return str.compare(x.name, y.name);
-    });
-
-    return output;
-}
-
-output_entity_header :: (docs: &doc.Doc, ent: &doc.Doc_Entity, output: &dyn_str) {
-    conv.format(output, "<div id=\"{}\" class=\"package-entry\">", ent.name);
-    dyn_str.append(output, "<div class=\"entry-header\">");
-
-    dyn_str.append(output, "<div>");
-    conv.format(output, "<span class=\"entry-name\">{}</span>", ent.name);
-    dyn_str.append(output, "</div>");
-
-    conv.format(output, "<span class=\"entry-source\"><a href=\"{}\">{}</a></span>", generate_link_from_source(ent.location, docs), SOURCE_SVG);
-    dyn_str.append(output, "</div>");
-}
-
-output_entity_name_link :: (docs: &doc.Doc, ent: &doc.Doc_Entity, output: &dyn_str) {
-    // conv.format(output, "<a class=\"entity-name\" href=\"{}\">{}</a>",
-    //     generate_link_from_source(ent.location, docs),
-    //     ent.name);
-    conv.format(output, "<span class=\"entity-name\">{}</span>", ent.name);
-}
-
-output_entity_description :: (ent: &doc.Doc_Entity, output: &dyn_str) {
-    if !ent.notes do return;
-
-    dyn_str.append(output, "<div class=\"description-container\">");
-    generated_markup := markdown.translate_to_html(markdown.indent_markdown_deindent(ent.notes));
-    defer delete(&generated_markup);
-
-    dyn_str.append(output, generated_markup);
-    dyn_str.append(output, "</div>");
-}
-
-output_procedure_definition :: (docs: &doc.Doc, p: &doc.Doc_Procedure, out: &dyn_str, outmost := true) {
-    if p.flags & .Is_Overloaded {
-        if outmost do output_entity_header(docs, p, out);
-        for& it in p.overloads {
-            it.name = p.name;
-
-            if it.flags & .Is_Overloaded {
-                output_procedure_definition(docs, it, out, false);
-                continue;
-            }
-
-            output_procedure_definition(docs, it, out, false);
-            output_entity_description(it, out);
-        }
-
-        if outmost {
-            output_entity_description(p, out);
-            dyn_str.append(out, "</div>");
-        }
-        return;
-    }
-
-    dyn_str.append(out, "<div class=\"source-definition\">");
-    conv.format(out, "<pre class=\"hljs\"><code class=\"language-onyx\">");
-
-    output_entity_name_link(docs, p, out);
-    conv.format(out, " :: {}(",
-        "macro " if p.flags&.Is_Macro else "");
-
-    for& param in p.params {
-        if !#first do dyn_str.append(out, ", ");
-
-        dyn_str.append(out, param.name);
-
-        if param.type {
-            conv.format(out, ": {}", param.type);
-        }
-    }
-
-    conv.format(out, ") -> {}", p.return_type);
-
-    if p.constraints {
-        dyn_str.append(out, "\n    where ");
-        for c in p.constraints {
-            if !#first do dyn_str.append(out, ", ");
-
-            dyn_str.append(out, c);
-        }
-    }
-
-    dyn_str.append(out, "</code></pre>");
-
-    dyn_str.append(out, "</div>");
-
-    output_entity_description(p, out);
-}
-
-output_struct_definition :: (docs: &doc.Doc, s: &doc.Doc_Structure, out: &dyn_str) {
-    dyn_str.append(out, "<div class=\"source-definition\">");
-    conv.format(out, "<pre class=\"hljs\"><code class=\"language-onyx\">");
-
-    output_entity_name_link(docs, s, out);
-    dyn_str.append(out, " :: struct");
-
-    if s.polymorph_arguments {
-        dyn_str.append(out, " (");
-        for& p in s.polymorph_arguments {
-            if !#first do dyn_str.append(out, ", ");
-
-            conv.format(out, "{}: {}", p.name, p.type);
-        }
-        dyn_str.append(out, ")");
-    }
-
-    
-    if s.constraints {
-        dyn_str.append(out, "\n    where ");
-        for c in s.constraints {
-            if !#first do dyn_str.append(out, ", ");
-
-            dyn_str.append(out, c);
-        }
-
-        dyn_str.append(out, "\n{\n");
-    } else {
-        dyn_str.append(out, " {\n");
-    }
-
-
-    for& member in s.members {
-        dyn_str.append(out, "    ");
-        dyn_str.append(out, member.name);
-
-        if member.type {
-            conv.format(out, ": {}", member.type);
-        }
-
-        dyn_str.append(out, "\n");
-    }
-
-    dyn_str.append(out, "}");
-    dyn_str.append(out, "</code></pre>");
-
-    dyn_str.append(out, "</div>");
-
-    output_entity_description(s, out);
-
-    Array.sort(s.methods, (x, y) => str.compare(x.name, y.name));
-    output_method_list(docs, s.methods, s.name, out);
-}
-
-output_enum_definition :: (docs: &doc.Doc, e: &doc.Doc_Enum, out: &dyn_str) {
-    dyn_str.append(out, "<div class=\"source-definition\">");
-    conv.format(out, "<pre class=\"hljs\"><code class=\"language-onyx\">");
-
-    output_entity_name_link(docs, e, out);
-    conv.format(out, " :: enum {}{\n", "#flags " if e.flags&.Is_Flags else "");
-
-    for& value in e.values {
-        dyn_str.append(out, "    ");
-        dyn_str.append(out, value.name);
-
-        conv.format(out, " :: {}\n", value.value);
-    }
-
-    dyn_str.append(out, "}");
-    dyn_str.append(out, "</code></pre>");
-
-    dyn_str.append(out, "</div>");
-
-    output_entity_description(e, out);
-}
-
-output_distinct_definition :: (docs: &doc.Doc, d: &doc.Doc_Distinct_Type, out: &dyn_str) {
-    dyn_str.append(out, "<div class=\"source-definition\">");
-    conv.format(out, "<pre class=\"hljs\"><code class=\"language-onyx\">");
-    output_entity_name_link(docs, d, out);
-    conv.format(out, " :: #distinct {}", d.wrapped_type);
-    dyn_str.append(out, "</code></pre>");
-
-    dyn_str.append(out, "</div>");
-
-    output_entity_description(d, out);
-
-    Array.sort(d.methods, (x, y) => str.compare(x.name, y.name));
-    output_method_list(docs, d.methods, d.name, out);
-}
-
-output_union_definition :: (docs: &doc.Doc, u: &doc.Doc_Union, out: &dyn_str) {
-    dyn_str.append(out, "<div class=\"source-definition\">");
-    conv.format(out, "<pre class=\"hljs\"><code class=\"language-onyx\">");
-
-    output_entity_name_link(docs, u, out);
-    dyn_str.append(out, " :: union");
-
-    if u.polymorph_arguments {
-        dyn_str.append(out, " (");
-        for& p in u.polymorph_arguments {
-            if !#first do dyn_str.append(out, ", ");
-
-            conv.format(out, "{}: {}", p.name, p.type);
-        }
-        dyn_str.append(out, ")");
-    }
-
-    
-    if u.constraints {
-        dyn_str.append(out, "\n    where ");
-        for c in u.constraints {
-            if !#first do dyn_str.append(out, ", ");
-
-            dyn_str.append(out, c);
-        }
-
-        dyn_str.append(out, "\n{\n");
-    } else {
-        dyn_str.append(out, " {\n");
-    }
-
-
-    for& variant in u.variants {
-        dyn_str.append(out, "    ");
-        dyn_str.append(out, variant.name);
-        dyn_str.append(out, ": ");
-        dyn_str.append(out, variant.type);
-        dyn_str.append(out, "\n");
-    }
-
-    dyn_str.append(out, "}");
-    dyn_str.append(out, "</code></pre>");
-
-    dyn_str.append(out, "</div>");
-
-    output_entity_description(u, out);
-
-    Array.sort(u.methods, (x, y) => str.compare(x.name, y.name));
-    output_method_list(docs, u.methods, u.name, out);
-}
-
-output_method_list :: (docs: &doc.Doc, methods: [] doc.Doc_Procedure, name: str, out: &dyn_str) {
-    if methods {
-        dyn_str.append(out, "<div class=\"method-header\">Methods</div>");
-
-        dyn_str.append(out, "<div>");
-        for &method in methods {
-            method.name = tprintf("{}.{}", name, method.name);
-
-            output_entity_header(docs, method, out);
-            if method.flags & .Is_Overloaded {
-                for& method.overloads {
-                    it.name = method.name;
-                    conv.format(out, "<div id=\"{}.{}\">", name, method.name);
-                    output_procedure_definition(docs, it, out);
-                    dyn_str.append(out, "</div>");
-                }
-            } else {
-                conv.format(out, "<div id=\"{}\">", method.name);
-                output_procedure_definition(docs, method, out);
-                dyn_str.append(out, "</div>");
-            }
-            dyn_str.append(out, "</div>");
-        }
-        dyn_str.append(out, "</div>");
-    }
-}
-
-
-build_package_tree_sidebar :: (docs: &doc.Doc, active_package: doc.Doc_Package.Id) -> str {
-    log(.Info, "Generating package sidebar.");
-
-    output: dyn_str;
-    dyn_str.append(&output, "<div class=\"package-sidebar\">");
-
-    dyn_str.append(&output, "<h2>Packages</h2>");
-
-    sorted_packages := Slice.copy(docs.packages)
-                    |> Slice.sort((x, y) => str.compare(x.qualified_name, y.qualified_name));
-
-    for p in sorted_packages {
-        if should_ignore_package(p.qualified_name) {
-            continue;
-        }
-
-        conv.format(&output,
-            "<a href=\"{}/{}.html\"><div class=\"item {}\">{}</div></a>",
-            url_prefix,
-            p.qualified_name,
-            "active" if cast(u32, active_package) == ~~p.id else "",
-            p.qualified_name);
-    }
-
-    dyn_str.append(&output, "</div>");
-
-    return output;
-    
-    /*tlp := Iterator.from(docs.packages, by_pointer=true)
-            |> Iterator.filter(x => cast(i32, x.parent) == -1)
-            |> Iterator.to_Array.)
-            |> Array.sort((x, y) => str.compare(x.name, y.name));
-    defer delete(&tlp);
-
-    for p in tlp {
-        recurse(docs, &output, p, active_package);
-    }
-
-    dyn_str.append(&output, "</div>");
-
-    return output;
-
-    recurse :: (docs: &doc.Doc, dest: &dyn_str, p: &doc.Doc_Package, active_package: doc.Doc_Package.Id) {
-        if should_ignore_package(p.qualified_name) {
-            return;
-        }
-
-        conv.format(dest,
-            "<a href=\"{}/{}.html\"><div class=\"item {}\">{}</div></a>",
-            url_prefix,
-            p.qualified_name,
-            "active" if cast(u32, active_package) == ~~p.id else "",
-            p.name);
-
-        if p.subpackages {
-            dyn_str.append(dest, "<div class=\"container\">");
-
-            Array.sort(p.subpackages, (x, y) use (docs) => {
-                return str.compare(docs.packages[~~x].name, docs.packages[~~y].name);
-            });
-
-            for p.subpackages {
-                recurse(docs, dest, &docs.packages[~~it], active_package);
-            }
-            dyn_str.append(dest, "</div>");
-        }
-    }*/
-}
-
-SidebarSymbol :: struct {
-    name: str;
-    link_name: str;
-    indent: u32;
-}
-
-build_symbol_sidebar :: (symbols: Iterator(SidebarSymbol), output: &dyn_str) {
-    return;
-    dyn_str.append(output, "<div class=\"symbol-sidebar\">");
-    dyn_str.append(output, "<h2>Symbols</h2>");
-
-    for symbols {
-        conv.format(output, "<a href=\"#{}\" style=\"position: relative; left: {}px\"><div class=\"symbol-link\">{}</div></a>",
-            it.link_name, it.indent * 20 + 8, it.name);
-    }
-
-    dyn_str.append(output, "</div>");
-}
-
-build_json_index_script_tag :: (docs: &doc.Doc) -> str {
-    #persist cached: str;
-    if cached {
-        return cached;
-    }
-
-    output: dyn_str;
-
-    dyn_str.append(&output, """<script>
-    window.PACKAGE_INDEX = [
-""");
-
-    Index_Entry :: struct {
-        Type :: enum { Proc; Struct; Method; Enum; Union; }
-        type: Type;
-        name: str;
-        visibility: doc.Doc_Visibility;
-        package_id: doc.Doc_Package.Id;
-        struct_name: str;
-    }
-
-    symbols := iter.concat(
-        Iterator.from(docs.structures)->flat_map(x => iter.concat(
-            Iterator.single(Index_Entry.{ .Struct, x.name, x.visibility, x.package_id }),
-            Iterator.from(x.methods)->map((m) use (x) =>
-                Index_Entry.{ .Method, m.name, x.visibility, x.package_id, x.name }
-            )
-        )),
-        Iterator.from(docs.enumerations)->map(x => Index_Entry.{ .Enum, x.name, x.visibility, x.package_id }),
-        Iterator.from(docs.unions)->flat_map(x => iter.concat(
-            Iterator.single(Index_Entry.{ .Union, x.name, x.visibility, x.package_id }),
-            Iterator.from(x.methods)->map((m) use (x) =>
-                Index_Entry.{ .Method, m.name, x.visibility, x.package_id, x.name }
-            )
-        )),
-        Iterator.from(docs.distinct_types)->flat_map(x => iter.concat(
-            Iterator.single(Index_Entry.{ .Struct, x.name, x.visibility, x.package_id }),
-            Iterator.from(x.methods)->map((m) use (x) =>
-                Index_Entry.{ .Method, m.name, x.visibility, x.package_id, x.name }
-            )
-        )),
-        Iterator.from(docs.procedures)->map(x => Index_Entry.{ .Proc, x.name, x.visibility, x.package_id }))
-        ->filter(x => x.visibility == .Public);
-
-    for sym in symbols {
-        pack := docs.packages[sym.package_id];
-        if should_ignore_package(pack.qualified_name) do continue;
-
-        dyn_str.append(&output, "{");
-        conv.format(&output,"\"type\":\"{}\",", sym.type);
-        conv.format(&output,"\"package\":\"{}\",", pack.qualified_name);
-
-        conv.format(&output,"\"name\":\"{}\",", sym.name);
-
-        dyn_str.append(&output, "},");
-    }
-
-    dyn_str.append(&output, "]; </script>");
-    
-    cached = output;
-    return output;
-}
-
-
-SOURCE_SVG :: """<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-6 h-6"><path stroke-linecap="round" stroke-linejoin="round" d="M17.25 6.75 22.5 12l-5.25 5.25m-10.5 0L1.5 12l5.25-5.25m7.5-3-4.5 16.5" /></svg>"""

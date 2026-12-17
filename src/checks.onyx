@@ -1,0 +1,154 @@
+use core {*}
+use core.encoding.json
+
+Gap :: struct {
+    name, location: str;
+    targets: [] str;
+}
+Coverage :: struct {
+    total, documented: i32;
+    missing: [..] Gap;
+    introductions: bool;
+}
+reports: Map(str, Coverage)
+
+Coverage.record :: (use stats: &Coverage, name, notes, location: str, targets: [] str) {
+    total += 1;
+    if description(notes) {
+        documented += 1;
+    } else {
+        missing << Gap.{name, location, targets};
+    }
+}
+
+Example :: struct {
+    mode, code, location: str;
+    targets: [..] str;
+}
+examples: [..] Example
+
+record_example :: (mode, code, location: str, targets: [] str) {
+    for &e in examples {
+        if e.mode == mode && e.code == code {
+            for target in targets do include_target(&e.targets, target);
+            return;
+        }
+    }
+    item := Example.{mode=mode, code=code, location=location};
+    for target in targets do item.targets << target;
+    examples << item;
+}
+
+report_coverage :: () {
+    total, covered := 0, 0;
+    for p in packages {
+        r := reports->get(p.name)->unwrap();
+        total += r.total;
+        covered += r.documented;
+        if options.coverage {
+            printf("{} {} / {} {}\n", p.name, r.documented, r.total, "" if r.introductions else "(no introduction)");
+            if !options.report do for gap in r.missing do printf("  {} {}\n", gap.name, gap.location);
+        }
+    }
+    if options.coverage do printf("{}/{} documented. {} distinct examples.\n", covered, total, examples.count);
+    unresolved: [..] str;
+    for key, _ in broken {
+        unresolved << key;
+        eprintf("Unresolved reference: {}\n", key);
+    }
+    if options.report {
+        write(options.report, cat("{\"packages\":", json.encode_string(reports)->unwrap(),
+            ",\"broken\":", json.encode_string(unresolved)->unwrap(), ",\"examples\":", aprintf("{}", examples.count), "}"));
+    }
+}
+
+
+Run :: struct {
+    process: os.Process;
+    lock: sync.Mutex;
+    finished: bool;
+    timed_out: bool;
+    diagnostics: str;
+}
+
+watch :: (run: &Run) {
+    start := time.Mono.now();
+    while true {
+        os.sleep(10);
+        {
+            sync.mutex_lock(&run.lock);
+            defer sync.mutex_unlock(&run.lock);
+            if run.finished do return;
+            if start->since()->as_s() >= 30 {
+                run.timed_out = true;
+                run.process->kill();
+                return;
+            }
+        }
+    }
+}
+
+read_errors :: (run: &Run) {
+    reader := io.Reader.make(&run.process.stderr);
+    run.diagnostics = io.Reader.read_all(&reader);
+    io.Reader.free(&reader);
+}
+
+run_example :: (example: Example, dir: str) -> bool {
+    source := os.Path.join(dir, "example.onyx");
+    write(source, example.code);
+    defer os.File.remove(source);
+    args: [..] str;
+    if example.mode == "onyx" {
+        args << "run";
+    } else {
+        args << "check";
+        for profile in profiles {
+            if Slice.contains(example.targets, profile.target) {
+                Array.concat(&args, profile.flags);
+                break;
+            }
+        }
+    }
+    args << "example.onyx";
+    run := Run.{process=os.Process.spawn("onyx", args, starting_directory=dir)};
+    if cast(i64) run.process.process_handle == 0 do return false;
+    defer run.process->destroy();
+
+    // Drain both streams while the program runs. An assertion may be printed
+    // by the runtime even when the host reports a successful process exit.
+    timer, errors: thread.Thread;
+    sync.mutex_init(&run.lock);
+    defer sync.mutex_destroy(&run.lock);
+    thread.spawn(&timer, &run, watch);
+    thread.spawn(&errors, &run, read_errors);
+    reader := io.Reader.make(&run.process);
+    output := io.Reader.read_all(&reader);
+    io.Reader.free(&reader);
+    result := run.process->wait();
+    sync.critical_section(&run.lock) { run.finished = true; }
+    thread.join(&timer);
+    thread.join(&errors);
+    if run.timed_out do eprintf("Example exceeded 30 seconds.\n");
+    if run.timed_out || result != .Success || str.contains(output, "Assert failed:") || str.contains(run.diagnostics, "Assert failed:") {
+        eprintf("{}{}\n", output, run.diagnostics);
+        return false;
+    }
+    return true;
+}
+
+check_examples :: () {
+    base := os.env("TMPDIR") ?? os.getcwd();
+    dir := os.Path.join(base, aprintf("onyx-doc-{}", time.Instant.now()->to_unix_ns()));
+    if os.Directory.exists(dir) || !os.Directory.create(dir) do fail(cat("Cannot create ", dir));
+    failed := 0;
+    for example in examples {
+        if !run_example(example, dir) {
+            eprintf("Failed example at {}\n", example.location);
+            failed += 1;
+        }
+    }
+    os.Directory.remove(dir);
+    printf("{}/{} examples passed.\n", examples.count - failed, examples.count);
+    if failed > 0 do os.exit(1);
+}

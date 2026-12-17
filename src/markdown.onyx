@@ -1,308 +1,209 @@
-// Maybe make this a separate packages later?
-package markdown
+use core {*}
 
-use core {string, iter, conv, array}
-
-translate_to_html :: #match #local {}
-
-#overload
-translate_to_html :: (s: str, allocator := context.allocator) -> str {
-    return translate_to_html(str.split_iter(s, "\n"));
+Prose :: struct {
+    out: &dyn_str;
+    pkg, location: str;
+    targets: [] str;
 }
 
-#overload
-translate_to_html :: (lines: Iterator(str), allocator := context.allocator) -> str {
-    output := make(dyn_str, allocator);
+// Keep source text untrusted, including labels, code and URL attributes.
+safe_url :: (s: str) -> bool {
+    if !s || str.starts_with(s, "//") do return false;
+    for c in s do if c < 32 || c == '\\' do return false;
+    return !str.contains(s, ':') || str.starts_with(s, "https://") ||
+           str.starts_with(s, "http://") || str.starts_with(s, "mailto:");
+}
 
-    state := Translator_State.{
-        state = .Base
-    };
+Prose.inline_text :: (use ctx: Prose, text: str) {
+    i := 0;
+    plain := 0;
+    while i < text.count {
+        c := text[i];
+        if c != '`' && c != '*' && c != '[' {
+            i += 1;
+            continue;
+        }
+        tail := text[i .. text.count];
+        token, closing, tag := "", "", "";
+        if c == '[' {
+            if str.starts_with(tail, "[[") {
+                token, closing = "[[", "]]";
+            } else {
+                token, closing = "[", "](";
+            }
+        } elseif c == '`' {
+            token, closing, tag = "`", "`", "code";
+        } elseif str.starts_with(tail, "**") {
+            token, closing, tag = "**", "**", "strong";
+        } else {
+            token, closing, tag = "*", "*", "em";
+        }
+        body := tail[token.count .. tail.count];
+        end := str.index_of(body, closing);
+        if end <= 0 { i += 1; continue; }
+        label := body[0 .. end];
+        consumed := token.count + end + closing.count;
+        dest := "";
+        if token == "[" {
+            rest := tail[consumed .. tail.count];
+            stop := str.index_of(rest, ')');
+            if stop < 0 { i += 1; continue; }
+            dest = rest[0 .. stop];
+            consumed += stop + 1;
+        }
+        append(out, escape(text[plain .. i]));
+        if token == "[[" {
+            key, title := str.bisect(label, '|');
+            key = str.strip_whitespace(key);
+            title = str.strip_whitespace(title);
+            link(out, pkg, key, title if title else key, location);
+        } elseif token == "[" {
+            if safe_url(dest) {
+                append(out, "<a href=\"", escape(dest), "\">", escape(label), "</a>");
+            } else {
+                append(out, escape(label));
+            }
+        } else {
+            append(out, "<", tag, ">", escape(label), "</", tag, ">");
+        }
+        i += consumed;
+        plain = i;
+    }
+    append(out, escape(text[plain .. text.count]));
+}
 
+metadata :: (line: str) -> bool {
+    key, _ := str.bisect(str.strip_whitespace(line), ' ');
+    return key == "@internal" || key == "@requires" || key == "@deprecated";
+}
+
+description :: (notes: str) -> str {
+    for line in str.split_iter(notes, '\n') {
+        val := str.strip_whitespace(line);
+        if val && !metadata(val) do return val;
+    }
+    return "";
+}
+
+list_kind :: (line: str) -> (str, i32) {
+    if str.starts_with(line, "- ") || str.starts_with(line, "* ") do return "ul", 2;
+    n := 0;
+    while n < line.count && line[n]->is_num() do n += 1;
+    if n > 0 && n+1 < line.count && line[n] == '.' && line[n+1] == ' ' do return "ol", n+2;
+    return "", 0;
+}
+
+table_rule :: (line: str) -> bool {
+    if !str.contains(line, "---") do return false;
+    for c in line do if !str.contains("|-: ", c) do return false;
+    return true;
+}
+
+Prose.row :: (use ctx: Prose, line, tag: str) {
+    append(out, "<tr>");
+    cells := str.trim_end(str.trim_start(str.strip_whitespace(line), '|'), '|');
+    for cell in str.split_iter(cells, '|') {
+        append(out, "<", tag, ">");
+        ctx->inline_text(str.strip_whitespace(cell));
+        append(out, "</", tag, ">");
+    }
+    append(out, "</tr>");
+}
+
+Prose.render :: (use ctx: Prose, notes: str) {
+    if !notes do return;
+    lines := str.split(notes, '\n');
+    defer raw_free(context.allocator, lines.data);
+    // Remove only indentation shared by every nonblank comment line.
+    indent := notes.count;
     for line in lines {
-        // Check for heading.
-        if str.starts_with(line, "#") {
-            flush_state_to_base(&state, &output);
-            hashes := Iterator.from(line)->take_while(x => x == '#')->count(x => true);
-
-            line = str.advance(line, hashes) |> str.strip_leading_whitespace();
-
-            conv.format(&output, "<h{}>{}</h{}>", hashes, line, hashes);
-            continue;
+        body := str.strip_leading_whitespace(line);
+        if body do indent = math.min(indent, line.count - body.count);
+    }
+    for &line in lines do *line = line.data[math.min(indent, line.count) .. line.count];
+    i := 0;
+    block := "";
+    while i < lines.count {
+        line := lines[i];
+        i += 1;
+        list, skip := list_kind(line);
+        fenced := str.starts_with(line, "```");
+        indented := str.starts_with(line, "    ") || str.starts_with(line, "\t");
+        table := i < lines.count && str.contains(line, '|') && table_rule(lines[i]);
+        plain := line && !list && !fenced && !indented && !table && !metadata(line) &&
+                 line[0] != '#' && line != "---" && !str.starts_with(line, "> ");
+        next_block := "p" if plain else list;
+        if block != next_block {
+            if block do append(out, "</", block, ">");
+            block = next_block;
+            if block do append(out, "<", block, ">");
+        } elseif plain {
+            append(out, " ");
         }
-
-        // Check for bullet list
-        if str.starts_with(line, "- ") || str.starts_with(line, "* ") {
-            set_translator_state(&state, &output, .Inside_Bullet_List);
-
-            line = str.advance(line, 2) |> str.strip_leading_whitespace();
-
-            dyn_str.append(&output, "<li>");
-            process_single_line(line, &output);
-            dyn_str.append(&output, "</li>");
-            continue;
-        }
-
-        // Check for horizontal rule
-        if str.starts_with(line, "---") {
-            flush_state_to_base(&state, &output);
-            dyn_str.append(&output, "<hr />");
-            continue;
-        }
-
-        // Empty lines clear formatting
-        if str.empty(line) {
-            flush_state_to_base(&state, &output);
-            continue;
-        }
-
-        // Check for starting a preformatted block.
-        if str.starts_with(line, "    ") || str.starts_with(line, "\t") {
-            set_translator_state(&state, &output, .Inside_Preformatted_Block);
-
-            if line[0] == '\t' {
-                line = str.advance(line, 1);
+        if !line do continue;
+        if plain {
+            ctx->inline_text(line);
+        } elseif list {
+            append(out, "<li>");
+            ctx->inline_text(line[skip .. line.count]);
+            append(out, "</li>");
+        } elseif fenced || indented {
+            mode := "onyx";
+            code: dyn_str;
+            if fenced {
+                mode = str.strip_whitespace(line[3 .. line.count]);
+                while i < lines.count && str.strip_whitespace(lines[i]) != "```" {
+                    append(&code, lines[i], "\n");
+                    i += 1;
+                }
+                if i < lines.count {
+                    i += 1;
+                    if mode == "onyx" || mode == "onyx,compile" do record_example(mode, code, location, targets);
+                }
             } else {
-                line = str.advance(line, 4);
-            }
-
-            conv.format(&output, "{}\n", line);
-            continue;
-        }
-
-        set_translator_state(&state, &output, .Inside_Paragraph);
-
-        line = str.strip_whitespace(line);
-        dyn_str.append(&output, " ");
-        process_single_line(line, &output);
-    }
-
-    flush_state_to_base(&state, &output);
-    return output;
-}
-
-#local
-process_single_line :: (line_: str, output: &dyn_str) {
-    Line_State :: enum { Normal; Bold; Italics; Bold_Italics; Code; }
-    line := line_;
-    state: Line_State;
-
-    tokens := line_tokenizer(line);
-    for tokens {
-        next_state := Line_State.Normal;
-
-        if it.is_character {
-            dyn_str.append(output, it.char);
-            continue;
-        }
-
-        switch it.action {
-            case .Bold         do next_state = .Bold;
-            case .Italics      do next_state = .Italics;
-            case .Bold_Italics do next_state = .Bold_Italics;
-            case .Code         do next_state = .Code;
-
-            case .Link {
-                if state != .Code {
-                    path := tokens->take_while(x => x.char != ']')->map(x => x.char)->collect();
-
-                    Iterator.next(tokens);
-                    Iterator.next(tokens);
-
-                    link := tokens->take_while(x => x.char != ')')->map(x => x.char)->collect();
-                    conv.format(output, "<a href=\"{}\">{}</a>", cast([] u8) link, cast([] u8) path);
+                i -= 1;
+                while i < lines.count {
+                    raw := lines[i];
+                    if !str.starts_with(raw, "    ") && !str.starts_with(raw, "\t") do break;
+                    n := 1 if raw[0] == '\t' else 4;
+                    append(&code, raw[n .. raw.count], "\n");
+                    i += 1;
                 }
             }
-        }
-
-        if next_state != .Normal {
-            if state != .Normal {
-                emit_tag_close(state);
-                state = .Normal;
-
-            } else {
-                state = next_state;
-                emit_tag_open(state);
+            lang, _ := str.bisect(mode, ',');
+            append(out, "<pre class=\"hljs\"><code class=\"language-", escape(lang), "\">", escape(code), "</code></pre>");
+        } elseif metadata(line) {
+            append(out, "<strong class=\"badge\">", escape(line[1 .. line.count]), "</strong>");
+        } elseif table {
+            append(out, "<table>");
+            ctx->row(line, "th");
+            i += 1;
+            while i < lines.count && str.contains(lines[i], '|') {
+                ctx->row(lines[i], "td");
+                i += 1;
             }
-        }
-    }
-
-    emit_tag_close(state);
-
-    emit_tag_open :: macro (state: Line_State) {
-        switch state {
-            case .Bold do dyn_str.append(output, "<strong>");
-            case .Italics do dyn_str.append(output, "<em>");
-            case .Bold_Italics do dyn_str.append(output, "<strong><em>");
-            case .Code do dyn_str.append(output, "<code class=\"hljs language-onyx\">");
-        }
-    }
-    
-    emit_tag_close :: macro (state: Line_State) {
-        switch state {
-            case .Bold do dyn_str.append(output, "</strong>");
-            case .Italics do dyn_str.append(output, "</em>");
-            case .Bold_Italics do dyn_str.append(output, "</em></strong>");
-            case .Code do dyn_str.append(output, "</code>");
-        }
-    }
-}
-
-#local
-line_tokenizer :: (line: str) -> Iterator(Token) {
-    return Iterator.generator(
-        &.{ line = line, offset = 0 },
-
-        (ctx: &$T) -> ? Token {
-            if ctx.offset >= ctx.line.length {
-                return .None;
-            }
-
-            ch := ctx.line[ctx.offset];
-            switch ch {
-                case '*' {
-                    if ctx.line[ctx.offset + 1] == '*' && ctx.line[ctx.offset + 2] == '*' {
-                        ctx.offset += 3;
-                        return Token.{false, 0, .Bold_Italics};
-                    }
-
-                    if ctx.line[ctx.offset + 1] == '*' {
-                        ctx.offset += 2;
-                        return Token.{false, 0, .Bold};
-                    }
-
-                    ctx.offset += 1;
-                    return Token.{false, 0, .Italics};
-                }
-
-                case '`' {
-                    ctx.offset += 1;
-                    return Token.{false, 0, .Code};
-                }
-
-                case '\\' {
-                    defer ctx.offset += 2;
-                    return Token.{ true, ctx.line[ctx.offset + 1] };
-                }
-
-                case '[' {
-                    defer ctx.offset += 1;
-                    return Token.{false, 0, .Link};
-                }
-
-                case _ {
-                    ctx.offset += 1;
-                    return Token.{ true, ch };
+            append(out, "</table>");
+        } elseif line == "---" {
+            append(out, "<hr>");
+        } elseif line[0] == '#' {
+            title := str.trim_start(line, '#');
+            level := aprintf("h{}", math.clamp(line.count - title.count, 2, 6));
+            append(out, "<", level, ">");
+            ctx->inline_text(str.strip_whitespace(title));
+            append(out, "</", level, ">");
+        } else {
+            append(out, "<blockquote>");
+            body := line[2 .. line.count];
+            for label in str.["NOTE", "WARNING", "IMPORTANT"] {
+                mark := cat("[!", label, "]");
+                if str.starts_with(body, mark) {
+                    append(out, "<strong>", label, "</strong>");
+                    body = body[mark.count .. body.count];
                 }
             }
-        }
-    );
-}
-
-#local
-Token :: struct {
-    is_character: bool;
-    char: u8;
-    action: Token_Action;
-}
-
-#local
-Token_Action :: enum {
-    Bold;
-    Italics;
-    Bold_Italics;
-    Code;
-    Link;
-}
-
-#local
-Translator_State :: struct {
-    // State to track between lines
-    state: State;
-    State :: enum {
-        Base;
-        Inside_Paragraph;
-        Inside_Preformatted_Block;
-        Inside_Numeric_List;
-        Inside_Bullet_List;
-    }
-}
-
-#local
-flush_state_to_base :: (state: &Translator_State, out: &dyn_str) {
-    switch state.state {
-        case .Inside_Paragraph {
-            dyn_str.append(out, "</p>");
-        }
-
-        case .Inside_Preformatted_Block {
-            dyn_str.append(out, "</code></pre>");
-        }
-
-        case .Inside_Numeric_List {
-            dyn_str.append(out, "</ol>");
-        }
-
-        case .Inside_Bullet_List {
-            dyn_str.append(out, "</ul>");
+            ctx->inline_text(body);
+            append(out, "</blockquote>");
         }
     }
-
-    state.state = .Base;
-}
-
-#local
-set_translator_state :: (state: &Translator_State, out: &dyn_str, s: Translator_State.State) {
-    if state.state == s do return;
-    
-    flush_state_to_base(state, out);
-
-    switch s {
-        case .Inside_Paragraph {
-            dyn_str.append(out, "<p>");
-        }
-
-        case .Inside_Preformatted_Block {
-            // :Config
-            dyn_str.append(out, "<pre class=\"hljs language-onyx\"><code>");
-        }
-
-        case .Inside_Numeric_List {
-            dyn_str.append(out, "<ol>");
-        }
-
-        case .Inside_Bullet_List {
-            dyn_str.append(out, "<ul>");
-        }
-    }
-
-    state.state = s;
-}
-
-
-
-
-indent_markdown_deindent :: (s_: str) -> Iterator(str) {
-    s := s_;
-    whitespace_count := 0;
-    for c in s_ {
-        if c == '\t' {
-            whitespace_count += 1;
-        }
-        elseif c == ' ' {
-            whitespace_count += 1;
-        }
-        elseif c == '\n' {
-            s = str.advance(s, whitespace_count + 1);
-            whitespace_count = 0;
-        }
-        else {
-            break;
-        }
-    }
-
-    return str.split_iter(s, "\n")
-        ->map(whitespace_count, (x, c) => {
-            if x.length < c do return "";
-            return str.advance(x, c);
-        });
+    if block do append(out, "</", block, ">");
 }

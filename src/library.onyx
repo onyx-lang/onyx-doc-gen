@@ -1,0 +1,312 @@
+use core {*}
+use core.encoding.json
+
+// File and package IDs are local to a compilation. Resolve both before
+// merging so that only names, signatures and documentation cross profiles.
+Profile :: struct {
+    target: str;
+    flags: [..] str;
+}
+profiles: [..] Profile
+
+Member :: struct {
+    name, signature, notes: str;
+}
+
+Variant :: struct {
+    kind, signature, notes, implementation: str;
+    uses_group_notes: bool;
+    file: str;
+    line: i32;
+    members: [..] Member;
+    targets: [..] str;
+}
+
+Symbol :: struct {
+    name: str;
+    group_notes: [..] Variant;
+    variants: [..] Variant;
+    targets: [..] str;
+}
+
+Package :: struct {
+    name: str;
+    internal: bool;
+    targets: [..] str;
+    intros: [..] Variant;
+    symbols: [..] &Symbol;
+    by_name: Map(str, &Symbol);
+    extra: Map(str, str);
+}
+
+packages: [..] &Package
+by_package: Map(str, &Package)
+supplement: json.Value
+
+include_target :: (list: &[..] str, target: str) {
+    for t in *list do if t == target do return;
+    Array.push(list, target);
+}
+
+merge :: (variants: &[..] Variant, item: Variant, target: str) {
+    for &v in *variants {
+        if v.kind != item.kind || v.signature != item.signature || v.notes != item.notes || v.uses_group_notes != item.uses_group_notes ||
+           v.implementation != item.implementation || v.members.count != item.members.count do continue;
+        equal := true;
+        for m, i in item.members {
+            other := v.members[i];
+            if m.signature != other.signature || m.notes != other.notes {
+                equal = false;
+                break;
+            }
+        }
+        if equal {
+            include_target(&v.targets, target);
+            return;
+        }
+    }
+    value := item;
+    value.targets << target;
+    Array.push(variants, value);
+}
+
+get_package :: (name: str) -> &Package {
+    if by_package->get(name) as existing do return existing;
+    if !name || str.contains(name, '/') || str.contains(name, '\\') || name == "." || name == ".." do fail("Invalid package name");
+    p := new(Package);
+    p.name = name;
+    p.by_name = make(Map(str, &Symbol));
+    p.extra = make(Map(str, str));
+    for entry in supplement[name]["entries"]->as_entry_array() {
+        p.extra->put(entry.key, entry.value->as_str());
+    }
+    by_package->put(name, p);
+    packages << p;
+    return p;
+}
+
+parameter :: (name, typ, initial: str) -> str {
+    text := name;
+    if typ do text = cat(text, ": ", typ);
+    if initial do text = cat(text, " = ", initial);
+    return text;
+}
+
+params :: (values: [] doc.Doc_Param) -> str {
+    out: dyn_str;
+    append(&out, "(");
+    for v, i in values {
+        if i > 0 do append(&out, ", ");
+        append(&out, parameter(v.name, v.type, v.default_value));
+    }
+    append(&out, ")");
+    return out;
+}
+
+requirements :: (constraints: [] str) -> str {
+    if !constraints do return "";
+    return cat("\n    where ", str.join(constraints, ", "));
+}
+
+Input :: struct {
+    data: doc.Doc;
+    target: str;
+    owners: [] &Package;
+    hidden: Map(str, bool);
+}
+
+Input.add :: (input: &Input, p: &Package, name: str, loc: doc.Doc_Location, v: Variant, group := false) {
+    first, _ := str.bisect(name, '.');
+    if input.hidden->get(cat(p.name, ".", first)) ?? false do return;
+    item := v;
+    if cast(u32) loc.file_id >= cast(u32) input.data.files.count do fail("Invalid ODOC file ID");
+    item.file = input.data.files[loc.file_id].name;
+    item.line = loc.line;
+    if !str.strip_whitespace(item.notes) do item.notes = p.extra->get(name) ?? "";
+    for &m in item.members {
+        if !str.strip_whitespace(m.notes) do m.notes = p.extra->get(cat(name, ".", m.name)) ?? "";
+    }
+    sym := p.by_name->get(name) ?? null;
+    if sym == null {
+        sym = new(Symbol);
+        sym.name = name;
+        p.by_name->put(name, sym);
+        p.symbols << sym;
+    }
+    include_target(&sym.targets, input.target);
+    if group {
+        merge(&sym.group_notes, item, input.target);
+    } else {
+        merge(&sym.variants, item, input.target);
+    }
+}
+
+Input.callable :: (input: &Input, p: &Package, name: str, fn: &doc.Doc_Procedure, inherited, implementation: str, operator_kind: bool) {
+    if fn.overloads {
+        notes := fn.notes;
+        if !str.strip_whitespace(notes) do notes = inherited;
+        if !notes do notes = p.extra->get(name) ?? "";
+        if notes do input->add(p, name, fn.location, .{notes=notes}, group=true);
+        for &sub in fn.overloads do input->callable(p, name, sub, notes, implementation, operator_kind);
+        return;
+    }
+
+    // Anonymous ODOC alternatives can carry a copy of the group
+    // comment. Count inherited text for coverage but render it only on the group.
+    notes := fn.notes;
+    if inherited do notes = str.strip_whitespace(notes);
+    shared := inherited.count > 0 && (!notes || notes == str.strip_whitespace(inherited));
+    if shared do notes = inherited;
+    kind := "procedure";
+    if fn.flags & .Is_Macro do kind = "macro";
+    if operator_kind do kind = "operator";
+    body := "#match";
+    if !(fn.flags & .Is_Overloaded) {
+        body = cat("macro " if kind == "macro" else "", params(fn.params), " -> ", fn.return_type, requirements(fn.constraints));
+    }
+    input->add(p, name, fn.location, .{
+        kind=kind, notes=notes, uses_group_notes=shared,
+        signature=cat(name, " :: ", body), implementation=implementation,
+    });
+}
+
+// Each record type contributes the same representation to the merger.
+// Keep method scopes qualified even when their underlying procedure is an alias.
+collect_entry :: #match {
+    (input: &Input, p: &Package, name: str, e: &doc.Doc_Procedure) {
+        input->callable(p, name, e, "", "", false);
+    },
+    (input: &Input, p: &Package, name: str, e: &doc.Doc_Declaration) {
+        value := Variant.{kind=e.kind, notes=e.notes};
+        if e.kind == "alias" do value.implementation = e.source;
+        switch e.kind {
+            case "variable" do value.signature = cat(name, e.source);
+            case "builtin" do value.signature = cat(name, " : ", e.source);
+            case _ do value.signature = cat(name, " :: ", e.source);
+        }
+        input->add(p, name, e.location, value);
+    },
+    (input: &Input, p: &Package, name: str, e: &doc.Doc_Enum) {
+        body := "enum #flags" if e.flags & .Is_Flags else "enum";
+        value := Variant.{kind="enum", notes=e.notes, signature=cat(name, " :: ", body)};
+        for m in e.values {
+            value.members << Member.{m.name, aprintf("{} :: {}", m.name, m.value), m.notes};
+        }
+        input->add(p, name, e.location, value);
+    },
+    (input: &Input, p: &Package, name: str, e: &doc.Doc_Distinct_Type) {
+        input->methods(p, name, e.methods);
+        input->add(p, name, e.location, .{kind="distinct", notes=e.notes,
+                                        signature=cat(name, " :: #distinct ", e.wrapped_type)});
+    },
+    (input: &Input, p: &Package, name: str, e: &doc.Doc_Structure) {
+        input->methods(p, name, e.methods);
+        value := aggregate("struct", name, e.notes, e.polymorph_arguments, e.constraints);
+        for m in e.members {
+            text := parameter(m.name, m.type, m.default_value);
+            if m.flags & .Is_Used do text = cat("use ", text);
+            value.members << Member.{m.name, text, m.notes};
+        }
+        input->add(p, name, e.location, value);
+    },
+    (input: &Input, p: &Package, name: str, e: &doc.Doc_Union) {
+        input->methods(p, name, e.methods);
+        value := aggregate("union", name, e.notes, e.polymorph_arguments, e.constraints);
+        for m in e.variants {
+            value.members << Member.{m.name, parameter(m.name, m.type, ""), m.notes};
+        }
+        input->add(p, name, e.location, value);
+    },
+}
+
+aggregate :: (kind, name, notes: str, args: [] doc.Doc_Param, constraints: [] str) -> Variant {
+    suffix := cat(" ", params(args)) if args else "";
+    return .{kind=kind, notes=notes, signature=cat(name, " :: ", kind, suffix, requirements(constraints))};
+}
+
+Input.methods :: (input: &Input, p: &Package, name: str, methods: [] doc.Doc_Procedure) {
+    for &method in methods {
+        if method.visibility == .Public do input->callable(p, cat(name, ".", method.name), method, "", "", false);
+    }
+}
+
+Input.owner :: (input: &Input, id: doc.Doc_Package.Id) -> &Package {
+    if cast(u32) id >= cast(u32) input.owners.count do fail("Invalid ODOC package ID");
+    return input.owners[id];
+}
+
+Input.collect :: (input: &Input, entries: [] $T, scan: bool) {
+    for &e in entries {
+        p := input->owner(e.package_id);
+        if p == null do continue;
+        name := e.name;
+        if scan {
+            // A dotted declaration may precede its private enclosing type.
+            key := cat(p.name, ".", name);
+            if !input.hidden->has(key) || e.visibility == .Public do input.hidden->put(key, e.visibility != .Public);
+            continue;
+        }
+        if e.visibility != .Public do continue;
+        if str.starts_with(name, cat(p.name, ".")) do name = name[p.name.count + 1 .. name.count];
+        collect_entry(input, p, name, e);
+    }
+}
+
+load_profile :: (path: str, profile: Profile) {
+    if !profile.target do fail("Empty target name");
+    for pre in profiles do if pre.target == profile.target do fail(cat("Repeated target ", profile.target));
+    profiles << profile;
+    contents := read(path);
+    parsed := doc.load(contents);
+    if !parsed do fail(cat(path, " requires ODOC v2. Regenerate with onyx build --doc."));
+    input := Input.{data=parsed->unwrap(), target=profile.target, hidden=make(Map(str, bool))};
+    input.owners = make([] &Package, input.data.packages.count);
+    for pkg in input.data.packages {
+        name := pkg.qualified_name;
+        for prefix in options.ignore do if prefix && str.starts_with(name, prefix) do continue continue;
+        p := get_package(name);
+        if cast(u32) pkg.id >= cast(u32) input.owners.count do fail("Invalid ODOC package table");
+        input.owners[pkg.id] = p;
+        intro := str.join(pkg.notes, "\n\n");
+        if !str.strip_whitespace(intro) do intro = supplement[name]["intro"]->as_str();
+        if str.contains(intro, "@internal") do p.internal = true;
+        include_target(&p.targets, profile.target);
+        merge(&p.intros, .{notes=intro}, profile.target);
+    }
+    for pass in 0 .. 2 {
+        input->collect(input.data.procedures, pass == 0);
+        input->collect(input.data.structures, pass == 0);
+        input->collect(input.data.enumerations, pass == 0);
+        input->collect(input.data.unions, pass == 0);
+        input->collect(input.data.distinct_types, pass == 0);
+        input->collect(input.data.declarations, pass == 0);
+    }
+    for &op in input.data.operators {
+        p := input->owner(op.procedure.package_id);
+        if p != null && op.procedure.visibility == .Public {
+            input->callable(p, cat("operator ", op.spelling), &op.procedure, "", op.implementation, true);
+        }
+    }
+    delete(&input.hidden);
+}
+
+load_library :: () {
+    by_package = make(Map(str, &Package));
+    supplement = json.null_value();
+    if options.supplement do supplement = decode(options.supplement);
+    if options.manifest {
+        dir := os.Path.directory(options.manifest);
+        for data in decode(options.manifest)->as_array() {
+            profile := Profile.{target=data["target"]->as_str()};
+            for flag in data["flags"]->as_array() do profile.flags << flag->as_str();
+            file := data["path"]->as_str();
+            if !os.Path.is_absolute(file) do file = os.Path.join(dir, file);
+            load_profile(file, profile);
+        }
+        if !profiles do fail("Empty documentation manifest");
+    } else {
+        load_profile(options.input, .{target="Default"});
+    }
+    Array.sort(packages, (a, b) => str.compare(a.name, b.name));
+    for p in packages do Array.sort(p.symbols, (a, b) => str.compare(a.name, b.name));
+}

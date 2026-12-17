@@ -1,0 +1,229 @@
+use core {*}
+use core.encoding.json
+
+SearchEntry :: struct {
+    name: str;
+    @json.Custom_Key.{"package"}
+    pkg: str;
+    type, url, description: str;
+    targets: [] str;
+    internal: bool;
+}
+
+search: [..] SearchEntry
+sidebar: dyn_str
+target_attributes: Map(str, str)
+
+index_entry :: (p: &Package, name, kind, notes: str, targets: [] str, internal: bool) {
+    entry := SearchEntry.{
+        name=p.name if kind == "package" else name,
+        pkg=p.name, type=kind, url=url(p.name, name),
+        description=description(notes), targets=targets, internal=internal
+    };
+    search << entry;
+}
+
+section :: (out: &dyn_str, class: str, targets: [] str, name := "", internal := false) {
+    // Many declarations have the same availability. Share the encoded array.
+    key := str.join(targets, "\x00");
+    attr := target_attributes->get(key) ?? "";
+    if !attr {
+        attr = escape(json.encode_string(targets)->unwrap());
+        target_attributes->put(key, attr);
+    }
+    append(out, "<section class=\"", class, "\" data-targets=\"", attr, "\"");
+    if name do append(out, " id=\"", escape(anchor(name)), "\"");
+    if internal do append(out, " data-internal=\"true\"");
+    append(out, ">");
+}
+
+availability :: (out: &dyn_str, targets: [] str) {
+    if targets.count == profiles.count do return;
+    for name in targets do append(out, "<span class=\"badge\">", escape(name), "</span> ");
+}
+
+// Show the layout even when the field documentation is folded. The member
+// names use the same anchors as search, which also opens the right details.
+render_signature :: (out: &dyn_str, p: &Package, sym: &Symbol, v: &Variant) {
+    append(out, "<pre><code>");
+    signature_html(out, p.name, v.signature);
+    if v.kind == "struct" || v.kind == "union" {
+        append(out, "\n{" if str.contains(v.signature, "\n") else " {");
+        for m in v.members {
+            append(out, "\n    ");
+            prefix := 0;
+            if str.starts_with(m.signature, "use ") {
+                append(out, "use ");
+                prefix = 4;
+            }
+            id := anchor(cat(sym.name, ".", m.name));
+            append(out, "<a href=\"#", quote_url(id), "\">", escape(m.name), "</a>");
+            signature_html(out, p.name, m.signature[prefix + m.name.count .. m.signature.count]);
+        }
+        if v.members do append(out, "\n");
+        append(out, "}");
+    }
+    append(out, "</code></pre>");
+}
+
+render_symbol :: (out: &dyn_str, p: &Package, sym: &Symbol, stats: &Coverage) {
+    internal := true;
+    for v in sym.variants do if !str.contains(v.notes, "@internal") do internal = false;
+    internal = internal || p.internal || str.starts_with(sym.name, "__");
+    first := sym.variants[0];
+    summary := sym.group_notes[0].notes if sym.group_notes else first.notes;
+    index_entry(p, sym.name, first.kind, summary, sym.targets, internal);
+    section(out, "package-entry", sym.targets, sym.name, internal);
+    append(out, "<div class=\"entry-header\"><span class=\"entry-name\">", escape(sym.name),
+           "</span><small>", escape(first.kind), " · internal" if internal else "", "</small></div>");
+
+    for group in sym.group_notes {
+        loc := aprintf("{}:{}", group.file, group.line);
+        ctx := Prose.{out, p.name, loc, group.targets};
+        section(out, "description-container", group.targets);
+        if group.targets.count != sym.targets.count do availability(out, group.targets);
+        ctx->render(group.notes);
+        append(out, "</section>");
+    }
+
+    // A member can appear in multiple layouts. Link to its first anchor and
+    // let the target selector reveal the applicable layout on navigation.
+    fields: [..] Symbol;
+    for &v in sym.variants {
+        loc := aprintf("{}:{}", v.file, v.line);
+        ctx := Prose.{out, p.name, loc, v.targets};
+        stats->record(sym.name, v.notes, loc, v.targets);
+        section(out, "description-container", v.targets);
+        availability(out, v.targets);
+        source_link(out, v);
+        render_signature(out, p, sym, v);
+        if !v.uses_group_notes do ctx->render(v.notes);
+        if v.members {
+            append(out, "<details", " open" if v.kind == "enum" && v.members.count < 12 else "", "><summary>Members (",
+                   tprintf("{}", v.members.count), ")</summary><dl>");
+            for m in v.members {
+                name := cat(sym.name, ".", m.name);
+                stats->record(name, m.notes, loc, v.targets);
+                id := escape(anchor(name));
+                append(out, "<dt data-field=\"", id, "\"");
+                if !p.by_name->has(name) {
+                    field: &Symbol = null;
+                    for &f in fields do if f.name == name { field = f; break; }
+                    if field == null {
+                        append(out, " id=\"", id, "\"");
+                        fields << Symbol.{name=name};
+                        field = &fields[fields.count-1];
+                        field.variants << Variant.{notes=m.notes};
+                    }
+                    for t in v.targets do include_target(&field.targets, t);
+                }
+                append(out, "><code>");
+                signature_html(out, p.name, m.signature);
+                append(out, "</code></dt><dd>");
+                ctx->render(m.notes);
+                append(out, "</dd>");
+            }
+            append(out, "</dl></details>");
+        }
+        append(out, "</section>");
+    }
+    for f in fields do index_entry(p, f.name, "member", f.variants[0].notes, f.targets, internal);
+    append(out, "</section>");
+}
+
+render_package :: (p: &Package, publish: bool) {
+    out: dyn_str;
+    defer delete(&out);
+    stats: Coverage;
+    append(&out, "<header class=\"package-heading\"><p class=\"package-kicker\">Package</p><h1>", escape(p.name), "</h1></header>");
+    index_entry(p, "", "package", p.intros[0].notes, p.targets, p.internal);
+    for intro in p.intros {
+        if description(intro.notes) do stats.introductions = true;
+        section(&out, "package-description", intro.targets);
+        availability(&out, intro.targets);
+        ctx := Prose.{&out, p.name, p.name, intro.targets};
+        ctx->render(intro.notes);
+        append(&out, "</section>");
+    }
+    for sym in p.symbols do render_symbol(&out, p, sym, &stats);
+    reports->put(p.name, stats);
+    if publish do page(cat("packages/", p.name, ".html"), p.name, out);
+}
+
+page :: (path, title, content: str) {
+    data := cat("""<!doctype html><html class="ui-theme" lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>""", escape(title), """ · Onyx</title><link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/highlight.min.css"><link rel="stylesheet" href="/static/reference.css">
+<script defer src="/static/fuse.js"></script><script defer src="/static/highlight.min.js"></script>
+<script defer src="/static/index.js"></script><script defer src="/static/reference.js"></script>
+</head><body>""", #file_contents "./parts/navbar.html", "<main>", sidebar,
+        "</aside><div class=\"main-view\">", content, "</div></main>", #file_contents "./parts/footer.html", "</body></html>");
+    write(os.Path.join(options.output, path), data);
+    str.free(data);
+}
+
+navigation :: () {
+    append(&sidebar, "<aside class=\"package-sidebar\"><h2><a href=\"", escape(url("index")),
+        "\">Library overview</a></h2>",
+        "<div class=\"reference-filters\"><label for=\"target\">Target</label>",
+        "<div class=\"target-picker\"><select id=\"target\"><option value=\"\">All targets</option>");
+    for profile in profiles do append(&sidebar, "<option>", escape(profile.target), "</option>");
+    append(&sidebar, "</select></div>",
+        "<label class=\"internal-filter\"><input id=\"internal\" type=\"checkbox\"> Show internal APIs</label></div>");
+    overview: dyn_str;
+    append(&overview, "<h1>Library overview</h1>");
+    groups := str.["core.alloc", "core.encoding", "core.intrinsics", "core.math", "runtime", "onyx", "wasi", "Library"];
+    for p in packages {
+        section(&sidebar, "item", p.targets);
+        append(&sidebar, "<a href=\"", escape(url(p.name)), "\">", escape(p.name), "</a></section>");
+    }
+    for group in groups {
+        started := false;
+        for p in packages {
+            match := "Library";
+            for prefix in groups {
+                if p.name == prefix || str.starts_with(p.name, cat(prefix, ".")) { match = prefix; break; }
+            }
+            if match != group do continue;
+            if !started { append(&overview, "<h2>", group, "</h2><dl>"); started = true; }
+            section(&overview, "summary", p.targets);
+            append(&overview, "<dt><a href=\"", escape(url(p.name)), "\">", escape(p.name), "</a></dt><dd>",
+                   "Internal · " if p.internal else "", escape(description(p.intros[0].notes)), "</dd></section>");
+        }
+        if started do append(&overview, "</dl>");
+    }
+    page("packages/index.html", "Library overview", overview);
+    if options.index {
+        custom: dyn_str;
+        ctx := Prose.{&custom, "", options.index, .[]};
+        ctx->render(read(options.index));
+        page("index.html", "Index", custom);
+    }
+}
+
+render_library :: () {
+    target_attributes = make(Map(str, str));
+    reports = make(Map(str, Coverage));
+    publish := !options.coverage && !options.examples;
+    if publish {
+        mkdir(os.Path.join(options.output, "packages"));
+        mkdir(os.Path.join(options.output, "static"));
+        navigation();
+    }
+    for p in packages do render_package(p, publish);
+    if publish {
+        assets := os.Path.join(options.output, "static");
+        write(os.Path.join(assets, "index.js"), cat("window.PACKAGE_INDEX=", json.encode_string(search)->unwrap(), ";"));
+        write(os.Path.join(assets, "FiraCode-Regular.woff"), #file_contents "./parts/FiraCode-Regular.woff");
+        write(os.Path.join(assets, "GeistMono-Medium.otf"), #file_contents "./parts/GeistMono-Medium.otf");
+        write(os.Path.join(assets, "favicon.ico"), #file_contents "./parts/favicon.ico");
+        write(os.Path.join(assets, "fuse.js"), #file_contents "./parts/fuse.js");
+        write(os.Path.join(assets, "highlight.min.css"), #file_contents "./parts/highlight.min.css");
+        write(os.Path.join(assets, "highlight.min.js"), #file_contents "./parts/highlight.min.js");
+        write(os.Path.join(assets, "logo_256.png"), #file_contents "./parts/logo_256.png");
+        write(os.Path.join(assets, "reference.css"), #file_contents "./parts/reference.css");
+        write(os.Path.join(assets, "reference.js"), #file_contents "./parts/reference.js");
+        write(os.Path.join(assets, "style.css"), #file_contents "./parts/style.css");
+    }
+}
