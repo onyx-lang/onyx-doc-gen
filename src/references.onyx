@@ -101,31 +101,72 @@ link :: (out: &dyn_str, pkg, name, label: str, location := "") {
     }
 }
 
+// Emit the colors and links together. Re-highlighting this HTML in the
+// browser would replace the anchors with plain text.
 signature_html :: (out: &dyn_str, pkg, text: str) {
-    // Only link complete identifiers. Escape punctuation separately so that
-    // operator spellings and type expressions cannot introduce HTML.
-    start := 0;
     i := 0;
     while i < text.count {
-        if !text[i]->is_alpha() && text[i] != '_' {
-            i += 1;
-            continue;
-        }
-        append(out, escape(text[start .. i]));
-        start = i;
-        while i < text.count {
-            c := text[i];
-            if c == '.' && i+1 < text.count && (text[i+1]->is_alpha() || text[i+1] == '_') {
+        start := i;
+        c := text[i];
+        i += 1;
+        style := "";
+        identifier := false;
+        if c == '"' || c == '\'' {
+            while i < text.count {
+                ch := text[i];
                 i += 1;
-                continue;
+                if ch == c do break;
+                if ch == '\\' && i < text.count do i += 1;
             }
-            if !c->is_alphanum() && c != '_' do break;
-            i += 1;
+            style = "string";
+        } elseif c->is_num() {
+            while i < text.count {
+                ch := text[i];
+                if ch == '.' && i+1 < text.count && text[i+1]->is_num() {
+                    i += 1;
+                    continue;
+                }
+                if !ch->is_alphanum() && ch != '_' do break;
+                i += 1;
+            }
+            style = "number";
+        } elseif c->is_alpha() || c == '_' || c == '$' || c == '#' {
+            while i < text.count {
+                ch := text[i];
+                if ch == '.' && i+1 < text.count && (text[i+1]->is_alpha() || text[i+1] == '_') {
+                    i += 1;
+                    continue;
+                }
+                if !ch->is_alphanum() && ch != '_' do break;
+                i += 1;
+            }
+            identifier = c != '$' && c != '#';
+            word := text[start .. i];
+            if c == '#' || Slice.contains(str.["struct", "union", "enum", "interface", "macro", "use", "where", "as", "typeof", "cast"], word) {
+                style = "keyword";
+            } elseif Slice.contains(str.["true", "false", "null", "null_proc"], word) {
+                style = "literal";
+            } elseif c == '$' {
+                style = "variable";
+            } elseif i < text.count && text[i] == ':' {
+                style = "attribute";
+                identifier = false; // Parameter names are local to the signature.
+            } elseif c->is_upper() || Slice.contains(str.[
+                "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64",
+                "bool", "str", "cstr", "dyn_str", "void", "rawptr", "type_expr", "any"
+            ], word) {
+                style = "type";
+            }
+        } else {
+            while i < text.count && text[i]->is_whitespace() do i += 1;
         }
-        link(out, pkg, text[start .. i], text[start .. i]);
-        start = i;
+
+        token := text[start .. i];
+        if style do append(out, "<span class=\"hljs-", style, "\">");
+        if identifier do link(out, pkg, token, token);
+        else do append(out, escape(token));
+        if style do append(out, "</span>");
     }
-    append(out, escape(text[start .. text.count]));
 }
 
 source_link :: (out: &dyn_str, item: &Variant) {

@@ -45,15 +45,17 @@ availability :: (out: &dyn_str, targets: [] str) {
 // Show the layout even when the field documentation is folded. The member
 // names use the same anchors as search, which also opens the right details.
 render_signature :: (out: &dyn_str, p: &Package, sym: &Symbol, v: &Variant) {
-    append(out, "<pre><code>");
-    signature_html(out, p.name, v.signature);
+    append(out, "<pre><code class=\"signature\"><span class=\"entity-name\">");
+    link(out, p.name, sym.name, sym.name);
+    append(out, "</span>");
+    signature_html(out, p.name, v.signature[sym.name.count .. v.signature.count]);
     if v.kind == "struct" || v.kind == "union" {
         append(out, "\n{" if str.contains(v.signature, "\n") else " {");
         for m in v.members {
             append(out, "\n    ");
             prefix := 0;
             if str.starts_with(m.signature, "use ") {
-                append(out, "use ");
+                append(out, "<span class=\"hljs-keyword\">use</span> ");
                 prefix = 4;
             }
             id := anchor(cat(sym.name, ".", m.name));
@@ -117,7 +119,7 @@ render_symbol :: (out: &dyn_str, p: &Package, sym: &Symbol, stats: &Coverage) {
                     }
                     for t in v.targets do include_target(&field.targets, t);
                 }
-                append(out, "><code>");
+                append(out, "><code class=\"signature\">");
                 signature_html(out, p.name, m.signature);
                 append(out, "</code></dt><dd>");
                 ctx->render(m.notes);
@@ -163,6 +165,40 @@ page :: (path, title, content: str) {
     str.free(data);
 }
 
+// Packages are sorted by qualified name. Group adjacent descendants by
+// their next component, even when a namespace has no page of its own.
+package_tree :: (start, limit: i32, offset := 0) {
+    append(&sidebar, "<ul>");
+    i := start;
+    while i < limit {
+        first := packages[i];
+        label, _ := str.bisect(first.name[offset .. first.name.count], '.');
+        path := first.name[0 .. offset + label.count];
+        prefix := cat(path, ".");
+        has_page := first.name == path;
+        end := i + 1;
+        while end < limit && str.starts_with(packages[end].name, prefix) do end += 1;
+        children := i + 1 if has_page else i;
+
+        append(&sidebar, "<li><div class=\"package-row\">");
+        if children < end {
+            append(&sidebar, "<button hidden type=\"button\" data-branch=\"", escape(path),
+                   "\" aria-label=\"Toggle subpackages of ", escape(path), "\"></button>");
+        }
+        if has_page {
+            section(&sidebar, "item", first.targets);
+            append(&sidebar, "<a href=\"", escape(url(path)), "\" title=\"", escape(path), "\">",
+                   escape(label), "</a></section>");
+        }
+        if children < end do append(&sidebar, "<span>", escape(label), "</span>");
+        append(&sidebar, "</div>");
+        if children < end do package_tree(children, end, prefix.count);
+        append(&sidebar, "</li>");
+        i = end;
+    }
+    append(&sidebar, "</ul>");
+}
+
 navigation :: () {
     append(&sidebar, "<aside class=\"package-sidebar\"><h2><a href=\"", escape(url("index")),
         "\">Library overview</a></h2>",
@@ -174,10 +210,9 @@ navigation :: () {
     overview: dyn_str;
     append(&overview, "<h1>Library overview</h1>");
     groups := str.["core.alloc", "core.encoding", "core.intrinsics", "core.math", "runtime", "onyx", "wasi", "Library"];
-    for p in packages {
-        section(&sidebar, "item", p.targets);
-        append(&sidebar, "<a href=\"", escape(url(p.name)), "\">", escape(p.name), "</a></section>");
-    }
+    append(&sidebar, "<nav class=\"package-tree\" aria-label=\"Packages\">");
+    package_tree(0, packages.count);
+    append(&sidebar, "</nav>");
     for group in groups {
         started := false;
         for p in packages {
